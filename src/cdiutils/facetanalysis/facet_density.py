@@ -102,6 +102,10 @@ class FacetDensityAnalyser:
         min_count (int): voxels within tol_deg needed for a density peak.
         min_patch (int): smallest connected patch counted in a facet.
         kernel_width_deg (float): width of the density kernel.
+        amplitude (np.ndarray): optional amplitude of the reconstruction.
+            When given, the surface normals come from the gradient of the
+            smoothed amplitude instead of the binary support (less
+            sensitive to the surface threshold).
     """
 
     def __init__(
@@ -115,6 +119,7 @@ class FacetDensityAnalyser:
         min_count=60,
         min_patch=30,
         kernel_width_deg=3.0,
+        amplitude=None,
     ):
         self.support = np.asarray(support) > 0
         self.top = tuple(top)
@@ -129,7 +134,9 @@ class FacetDensityAnalyser:
         self.facets = []
         self.orientation_cost_deg = None
 
-        self.surface, self.normals = self.surface_normals(self.support, sigma)
+        self.surface, self.normals = self.surface_normals(
+            self.support, sigma, amplitude=amplitude
+        )
         self.idx = np.argwhere(self.surface)
         self.gap = self.planar_gap(self.support)
         self.gap_face = ndimage.binary_dilation(self.gap)[self.surface]
@@ -251,12 +258,16 @@ class FacetDensityAnalyser:
     # ---------------------------------------------------------- surface
 
     @staticmethod
-    def surface_normals(support, sigma=1.5):
+    def surface_normals(support, sigma=1.5, amplitude=None):
         """Outer voxel layer of a support and its outward normals.
 
         Args:
             support (np.ndarray): 3D support.
             sigma (float): smoothing before the gradient (voxels).
+            amplitude (np.ndarray): optional amplitude; if given, the
+                normals follow its smoothed gradient (normalised to its
+                99th percentile inside the support) instead of the binary
+                support's.
 
         Returns:
             tuple: surface mask and (n, 3) unit normals in the order of
@@ -264,7 +275,12 @@ class FacetDensityAnalyser:
         """
         support = np.asarray(support) > 0
         surface = support & ~ndimage.binary_erosion(support)
-        smooth = ndimage.gaussian_filter(support.astype(float), sigma)
+        if amplitude is None:
+            field = support.astype(float)
+        else:
+            field = np.abs(np.asarray(amplitude, float))
+            field = field / np.percentile(field[support], 99)
+        smooth = ndimage.gaussian_filter(field, sigma)
         normals = -np.array(np.gradient(smooth))[:, surface].T
         normals /= np.linalg.norm(normals, axis=1)[:, None] + 1e-12
         return surface, normals
@@ -714,6 +730,212 @@ class FacetDensityAnalyser:
                     row[value_name] = float(np.nanmean(value[member]))
                 bounds.append(row)
         return pd.DataFrame(rows), pd.DataFrame(bounds)
+
+    def surface_regions(self, label=None):
+        """Nearest facet of every outer voxel, along the surface.
+
+        The facet patches of assign() are grown one 26-neighbour step at a
+        time over the outer layer until every connected surface voxel
+        has a facet: a partition of the surface into facet regions, so
+        that edges and corners exist even where the crystal is rounded
+        and no voxel is assigned (gap faces are not grown).
+
+        Args:
+            label (np.ndarray): labels of assign() (computed if None).
+
+        Returns:
+            tuple: (region, steps): facet id of each outer voxel (-1 if
+            unreachable) and its distance in steps to that facet.
+        """
+        label = self.assign() if label is None else label
+        grid = np.full(self.support.shape, -1, int)
+        grid[tuple(self.idx.T)] = np.where(label >= 0, label + 1, 0)
+        steps = np.zeros(self.support.shape, int)
+        cube = np.ones((3, 3, 3))
+        for step in range(1, max(self.support.shape)):
+            free = grid == 0
+            if not free.any():
+                break
+            grown = ndimage.grey_dilation(np.maximum(grid, 0), footprint=cube)
+            take = free & (grown > 0)
+            if not take.any():
+                break
+            grid[take] = grown[take]
+            steps[take] = step
+        region = grid[tuple(self.idx.T)] - 1
+        return region, steps[tuple(self.idx.T)]
+
+    def junctions(
+        self,
+        quantities=None,
+        radius=2.0,
+        min_edge_voxels=10,
+        min_corner_voxels=3,
+    ):
+        """Edges and corners between the facets, with their values.
+
+        The outer layer is partitioned into facet regions
+        (surface_regions); a voxel within ``radius`` steps (along the
+        surface) of exactly two regions belongs to the edge of that pair,
+        of three or more to the corner of that set. Shape measures of
+        corrosion or rounding: ``unassigned_share`` (part of the junction
+        assigned to no facet by assign(), i.e. not flat) and
+        ``rounding_deg`` (mean angle between the voxel normals and the
+        nearest of the junction's facet normals; small for a sharp edge).
+        Both are comparative: compare one edge across the scans of a
+        series (same smoothing sigma), not absolute values; at corners
+        rounding_deg is dominated by the smoothing of the normals.
+
+        Args:
+            quantities (dict): name -> 3D array, averaged over the
+                junction at the surface ('<name>_surface') and 1.5-2.5
+                voxels below ('<name>_below').
+            radius (float): half width of a junction (steps on the
+                surface).
+            min_edge_voxels (int): smallest edge kept.
+            min_corner_voxels (int): smallest corner kept.
+
+        Returns:
+            pd.DataFrame: one row per edge or corner: kind, facet ids,
+            hkl, dihedral angle (edges), voxels, height_nm, the shape
+            measures and the quantities.
+        """
+        label = self.assign()
+        n_facets = len(self.facets)
+        if n_facets < 2:
+            return pd.DataFrame()
+        region, _ = self.surface_regions(label)
+        surface_grid = np.zeros(self.support.shape, bool)
+        surface_grid[tuple(self.idx.T)] = True
+        n_steps = int(np.ceil(radius))
+        cube = np.ones((3, 3, 3))
+        near = np.zeros((len(self.idx), n_facets), bool)
+        for k in range(n_facets):
+            grown = np.zeros(self.support.shape, bool)
+            grown[tuple(self.idx[region == k].T)] = True
+            if not grown.any():
+                continue
+            for _ in range(n_steps):
+                grown = (
+                    ndimage.binary_dilation(grown, structure=cube)
+                    & surface_grid
+                )
+            near[:, k] = grown[tuple(self.idx.T)]
+        count = near.sum(1)
+        directions = self.facet_directions()
+        bottom = np.nonzero(self.support.any((0, 2)))[0].min()
+        height = (self.idx[:, 1] - bottom) * self.voxel_size
+        values = {}
+        for name, array in (quantities or {}).items():
+            values[f"{name}_surface"] = array[tuple(self.idx.T)]
+            values[f"{name}_below"] = self._below(array)
+        keys = {}
+        for i in np.nonzero(count >= 2)[0]:
+            members = tuple(np.nonzero(near[i])[0].tolist())
+            keys.setdefault(members, []).append(i)
+        rows = []
+        for members, voxels in keys.items():
+            voxels = np.array(voxels)
+            edge = len(members) == 2
+            if len(voxels) < (min_edge_voxels if edge else min_corner_voxels):
+                continue
+            normals = directions[list(members)]
+            deviation = self.angle_deg(self.normals[voxels], normals)
+            row = dict(
+                kind="edge" if edge else "corner",
+                facet_ids=str(members),
+                hkl=" ".join(
+                    self.compact(str(tuple(self.facets[k]["hkl"])))
+                    for k in members
+                ),
+                dihedral_deg=(
+                    float(self.angle_deg(normals[0], normals[1])[0, 0])
+                    if edge
+                    else np.nan
+                ),
+                voxels=int(len(voxels)),
+                height_nm=float(height[voxels].mean()),
+                unassigned_share=float((label[voxels] < 0).mean()),
+                rounding_deg=float(deviation.min(1).mean()),
+            )
+            for name, value in values.items():
+                row[name] = float(np.nanmean(value[voxels]))
+            rows.append(row)
+        return pd.DataFrame(rows)
+
+    @classmethod
+    def stability(
+        cls,
+        supports,
+        reference,
+        quantities=None,
+        amplitudes=None,
+        **kwargs,
+    ):
+        """Facets and junctions of one scan over several supports.
+
+        Re-runs the reference orientation on each support (e.g. a band of
+        iso levels, or independent reconstructions of the same scan, all
+        in the same frame) and reports, per facet and per junction, how
+        often it is found and the spread of its values. A feature found
+        in every support, with a spread below the differences discussed,
+        does not depend on the surface threshold or on one
+        reconstruction.
+
+        Args:
+            supports (dict): name -> 3D support.
+            reference (dict): output of analyse (or reference()).
+            quantities (dict): name -> dict of 3D arrays per support name
+                (same keys as supports), or None.
+            amplitudes (dict): optional name -> amplitude (normals from
+                the amplitude).
+            **kwargs: other FacetDensityAnalyser arguments.
+
+        Returns:
+            tuple: (facets, junctions) DataFrames with one row per feature
+            and support ('support' column), and (facet_summary,
+            junction_summary): per feature, the share of supports where
+            it is found and the std of each value over them.
+        """
+        facet_tables = []
+        junction_tables = []
+        for name, support in supports.items():
+            analyser = cls.from_reference(
+                support,
+                reference,
+                amplitude=None if amplitudes is None else amplitudes[name],
+                **kwargs,
+            )
+            values = None if quantities is None else quantities[name]
+            facets, _ = analyser.statistics(values or {})
+            junctions = analyser.junctions(values)
+            facets["support"] = name
+            junctions["support"] = name
+            facet_tables.append(facets)
+            junction_tables.append(junctions)
+        facets = pd.concat(facet_tables, ignore_index=True)
+        junctions = pd.concat(junction_tables, ignore_index=True)
+        n_supports = len(supports)
+
+        def summary(table, key):
+            if table.empty:
+                return pd.DataFrame()
+            numeric = table.select_dtypes("number").columns.drop(
+                ["facet_id"], errors="ignore"
+            )
+            grouped = table.groupby(key)
+            out = grouped[list(numeric)].mean()
+            spread = grouped[list(numeric)].std().add_suffix("_std")
+            out = out.join(spread)
+            out["found_share"] = grouped.size() / n_supports
+            return out.reset_index()
+
+        return (
+            facets,
+            junctions,
+            summary(facets, "facet_id"),
+            summary(junctions, "facet_ids"),
+        )
 
     def scan_peaks(self):
         """Peaks of this scan, matched to the facets of the reference.
