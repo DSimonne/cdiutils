@@ -100,3 +100,75 @@ def test_stereographic_projection():
     x, y = FacetDensityAnalyser.stereographic(np.array([[0, 1, 0], [1, 0, 0]]))
     np.testing.assert_allclose([x[0], y[0]], [0, 0], atol=1e-9)
     assert np.isclose(np.hypot(x[1], y[1]), 90)
+
+
+@pytest.fixture(scope="module")
+def tilted_reference(tilted):
+    """Reference analysis of the sharp tilted crystal."""
+    support, _ = tilted
+    analyser = FacetDensityAnalyser(support, top=(1, 1, 1), min_count=20)
+    return analyser.analyse()
+
+
+def test_junctions_edges_and_corners(tilted, tilted_reference):
+    support, _ = tilted
+    analyser = FacetDensityAnalyser.from_reference(support, tilted_reference)
+    junctions = analyser.junctions({"one": np.ones(support.shape)})
+    assert {"edge", "corner"} <= set(junctions.kind)
+    edges = junctions[junctions.kind == "edge"]
+    # cubic dihedral angles: {100}/{111} 54.7 deg, {111}/{111} 70.5 deg,
+    # {100}/{100} 90 deg (between facet normals)
+    expected = np.array([54.74, 70.53, 90.0, 109.47])
+    misfit = np.abs(edges.dihedral_deg.values[:, None] - expected).min(1)
+    assert np.median(misfit) < 5
+    assert np.allclose(edges.one_surface, 1)
+
+
+def test_rounded_edges_are_detected(tilted, tilted_reference):
+    support, _ = tilted
+    from scipy import ndimage
+
+    rounded = ndimage.gaussian_filter(support.astype(float), 3) > 0.5
+    sharp = FacetDensityAnalyser.from_reference(
+        support, tilted_reference
+    ).junctions()
+    soft = FacetDensityAnalyser.from_reference(
+        rounded, tilted_reference
+    ).junctions()
+    edges_sharp = sharp[sharp.kind == "edge"]
+    edges_soft = soft[soft.kind == "edge"]
+    assert edges_soft.rounding_deg.median() > edges_sharp.rounding_deg.median()
+    assert (
+        edges_soft.unassigned_share.median()
+        > edges_sharp.unassigned_share.median()
+    )
+
+
+def test_amplitude_normals_match_support_normals(tilted):
+    support, _ = tilted
+    from scipy import ndimage
+
+    amplitude = ndimage.gaussian_filter(support.astype(float), 1.0)
+    _, from_support = FacetDensityAnalyser.surface_normals(support)
+    _, from_amplitude = FacetDensityAnalyser.surface_normals(
+        support, amplitude=amplitude
+    )
+    angles = np.degrees(
+        np.arccos(np.clip((from_support * from_amplitude).sum(1), -1, 1))
+    )
+    assert np.median(angles) < 5
+
+
+def test_stability_over_an_iso_band(tilted, tilted_reference):
+    support, _ = tilted
+    from scipy import ndimage
+
+    smooth = ndimage.gaussian_filter(support.astype(float), 1.0)
+    supports = {f"iso{level}": smooth > level for level in (0.4, 0.5, 0.6)}
+    facets, junctions, facet_summary, junction_summary = (
+        FacetDensityAnalyser.stability(supports, tilted_reference)
+    )
+    assert set(facets.support) == set(supports)
+    big = facet_summary[facet_summary.voxels > 60]
+    assert (big.found_share == 1).all()
+    assert not junction_summary.empty
