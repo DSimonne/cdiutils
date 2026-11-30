@@ -150,6 +150,13 @@ Unreleased
   (``planar_gap``) kept apart from the outer surface, per-facet statistics,
   stereographic projections and pole figures; ``from_reference`` reuses one
   indexing across conditions.
+* **Edges and corners** (``FacetDensityAnalyser.junctions``): the outer layer
+  is split into facet regions (``surface_regions``, nearest facet along the
+  surface), edges and corners are where two or more regions meet, with
+  dihedral angle, rounding measures and values at and below the surface;
+  normals optionally from the amplitude (``amplitude=``); ``stability``
+  reruns a reference over several supports (iso band, independent
+  reconstructions) and reports how often each feature is found.
 * **Phasing options** (:class:`~cdiutils.process.PyNXPhaser`):
   ``coarse_to_fine_phasing`` (phase on binned data, then refine at full
   size), ``genetic_phasing`` (with ``twin_align``), ``bandwidth_psf``
